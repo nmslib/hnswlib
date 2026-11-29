@@ -628,6 +628,8 @@ class Index {
         {
             py::gil_scoped_release l;
             get_input_array_shapes(buffer, &rows, &features);
+            if (features != dim)
+                HNSWLIB_THROW_RUNTIME_ERROR("Wrong dimensionality of the vectors");
 
             // avoid using threads when the number of searches is small:
             if (rows <= num_threads * 4) {
@@ -866,6 +868,8 @@ class BFIndex {
         {
             py::gil_scoped_release l;
             get_input_array_shapes(buffer, &rows, &features);
+            if (features != dim)
+                HNSWLIB_THROW_RUNTIME_ERROR("Wrong dimensionality of the vectors");
 
             data_numpy_l = new hnswlib::labeltype[rows * k];
             data_numpy_d = new dist_t[rows * k];
