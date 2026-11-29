@@ -450,10 +450,11 @@ class HierarchicalNSW : public AlgorithmInterface<dist_t> {
                             flag_remove_extra = top_candidates.size() > ef;
                         }
                         while (flag_remove_extra) {
-                            tableint id = top_candidates.top().second;
+                            const auto removed = top_candidates.top();
                             top_candidates.pop();
                             if (!bare_bone_search && stop_condition) {
-                                stop_condition->remove_point_from_result(getExternalLabel(id), getDataByInternalId(id), dist);
+                                stop_condition->remove_point_from_result(
+                                    getExternalLabel(removed.second), getDataByInternalId(removed.second), removed.first);
                                 flag_remove_extra = stop_condition->should_remove_extra();
                             } else {
                                 flag_remove_extra = top_candidates.size() > ef;
