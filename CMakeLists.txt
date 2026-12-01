@@ -265,6 +265,9 @@ if(HNSWLIB_EXAMPLES)
 
     # For historical reasons, the "main" program links with sift_1b.cpp.
     add_example_or_test(main tests/cpp/main.cpp tests/cpp/sift_1b.cpp)
+    if(WIN32)
+        target_link_libraries(main psapi)
+    endif()
 
     foreach(target_name IN LISTS HNSWLIB_TARGETS_REQUIRING_EXCEPTIONS)
         if(NOT TARGET ${target_name})
