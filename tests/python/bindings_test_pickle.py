@@ -149,3 +149,58 @@ class PickleUnitTests(unittest.TestCase):
 
     def test_cosine_space(self):
         test_space_main(self, 'cosine', 32)
+
+
+class PickleRandomStateTests(unittest.TestCase):
+    """A pickled index must resume its random generators, not restart them.
+
+    Regression test for https://github.com/nmslib/hnswlib/issues/713: nodes
+    appended after a pickle round trip used to draw levels from a reseeded
+    generator, so the clone diverged from the original index.
+    """
+
+    def test_appends_after_pickle_match_original(self):
+        rng = np.random.default_rng(89)
+        data = rng.normal(size=(60, 8)).astype(np.float32)
+        ids = np.r_[100:130, 1000:1030]
+
+        original = hnswlib.Index(space="l2", dim=8)
+        original.init_index(max_elements=70, M=4, ef_construction=20, random_seed=89)
+        original.add_items(data[:30], ids[:30], num_threads=1)
+
+        clone = pickle.loads(pickle.dumps(original))
+
+        original.add_items(data[30:], ids[30:], num_threads=1)
+        clone.add_items(data[30:], ids[30:], num_threads=1)
+
+        original.set_ef(1000)
+        clone.set_ef(1000)
+        labels_o, dists_o = original.knn_query(data, k=1, num_threads=1)
+        labels_c, dists_c = clone.knn_query(data, k=1, num_threads=1)
+        self.assertTrue((labels_o == labels_c).all(),
+                        "clone diverged from the original after identical appends")
+        self.assertTrue(np.allclose(dists_o, dists_c),
+                        "clone distances diverged from the original")
+
+    def test_double_pickle_round_trip_keeps_state(self):
+        rng = np.random.default_rng(89)
+        data = rng.normal(size=(60, 8)).astype(np.float32)
+        ids = np.r_[100:130, 1000:1030]
+
+        original = hnswlib.Index(space="l2", dim=8)
+        original.init_index(max_elements=70, M=4, ef_construction=20, random_seed=89)
+        original.add_items(data[:30], ids[:30], num_threads=1)
+
+        clone = pickle.loads(pickle.dumps(original))
+        original.add_items(data[30:45], ids[30:45], num_threads=1)
+        clone.add_items(data[30:45], ids[30:45], num_threads=1)
+        clone2 = pickle.loads(pickle.dumps(clone))
+        original.add_items(data[45:], ids[45:], num_threads=1)
+        clone2.add_items(data[45:], ids[45:], num_threads=1)
+
+        original.set_ef(1000)
+        clone2.set_ef(1000)
+        labels_o, _ = original.knn_query(data, k=1, num_threads=1)
+        labels_c2, _ = clone2.knn_query(data, k=1, num_threads=1)
+        self.assertTrue((labels_o == labels_c2).all(),
+                        "second-generation clone diverged from the original")
