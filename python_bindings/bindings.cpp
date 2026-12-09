@@ -1,4 +1,5 @@
 #include <iostream>
+#include <sstream>
 #include <pybind11/functional.h>
 #include <pybind11/pybind11.h>
 #include <pybind11/numpy.h>
@@ -409,8 +410,10 @@ class Index {
             delete[] f;
             });
 
-        /*  TODO: serialize state of random generators appr_alg->level_generator_ and appr_alg->update_probability_generator_  */
-        /*        for full reproducibility / to avoid re-initializing generators inside Index::createFromParams         */
+        std::ostringstream level_generator_state;
+        level_generator_state << appr_alg->level_generator_;
+        std::ostringstream update_probability_generator_state;
+        update_probability_generator_state << appr_alg->update_probability_generator_;
 
         return py::dict(
             "offset_level0"_a = appr_alg->offsetLevel0_,
@@ -430,6 +433,8 @@ class Index {
             "has_deletions"_a = (bool)appr_alg->num_deleted_,
             "size_links_per_element"_a = appr_alg->size_links_per_element_,
             "allow_replace_deleted"_a = appr_alg->allow_replace_deleted_,
+            "level_generator_state"_a = py::bytes(level_generator_state.str()),
+            "update_probability_generator_state"_a = py::bytes(update_probability_generator_state.str()),
 
             "label_lookup_external"_a = py::array_t<hnswlib::labeltype>(
                 { appr_alg->label_lookup_.size() },  // shape
@@ -494,8 +499,6 @@ class Index {
 
         Index<float>* new_index = new Index<float>(space_name_, dim_);
 
-        /*  TODO: deserialize state of random generators into new_index->level_generator_ and new_index->update_probability_generator_  */
-        /*        for full reproducibility / state of generators is serialized inside Index::getIndexParams                      */
         new_index->seed = d["seed"].cast<size_t>();
 
         if (index_inited_) {
@@ -607,6 +610,19 @@ class Index {
                     if (allow_replace_deleted) appr_alg->deleted_elements.insert(i);
                 }
             }
+        }
+
+        // Resume the random generators when the state carries them, so nodes
+        // appended after a pickle round trip draw the same levels and update
+        // decisions as in the original index. Pickles written before these
+        // keys existed simply reseed, matching the previous behavior.
+        if (d.contains("level_generator_state")) {
+            std::istringstream level_state(d["level_generator_state"].cast<std::string>());
+            level_state >> appr_alg->level_generator_;
+        }
+        if (d.contains("update_probability_generator_state")) {
+            std::istringstream update_probability_state(d["update_probability_generator_state"].cast<std::string>());
+            update_probability_state >> appr_alg->update_probability_generator_;
         }
     }
 
