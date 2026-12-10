@@ -1,7 +1,32 @@
 #pragma once
 #include "hnswlib.h"
+#include <algorithm>
+#include <cmath>
+#include <limits>
 
 namespace hnswlib {
+
+// Keep the ordinary float/SIMD path unchanged. Recompute overflowed
+// distances in double precision before saturating the float return value.
+static float
+FiniteInnerProductDistance(float distance, const void *pVect1, const void *pVect2,
+                           const void *qty_ptr) {
+    if (std::isfinite(distance))
+        return distance;
+    const float *a = static_cast<const float *>(pVect1);
+    const float *b = static_cast<const float *>(pVect2);
+    const size_t qty = *static_cast<const size_t *>(qty_ptr);
+    double product = 0;
+    for (size_t i = 0; i < qty; ++i) {
+        // Preserve existing behavior for non-finite input vectors.
+        if (!std::isfinite(a[i]) || !std::isfinite(b[i]))
+            return distance;
+        product += static_cast<double>(a[i]) * static_cast<double>(b[i]);
+    }
+    const double result = 1.0 - product;
+    const double limit = std::numeric_limits<float>::max();
+    return static_cast<float>(std::max(-limit, std::min(limit, result)));
+}
 
 static float
 InnerProduct(const void *pVect1, const void *pVect2, const void *qty_ptr) {
@@ -20,7 +45,7 @@ InnerProduct(const void *pVect1, const void *pVect2, const void *qty_ptr) {
 
 static float
 InnerProductDistance(const void *pVect1, const void *pVect2, const void *qty_ptr) {
-    return 1.0f - InnerProduct(pVect1, pVect2, qty_ptr);
+    return FiniteInnerProductDistance(1.0f - InnerProduct(pVect1, pVect2, qty_ptr), pVect1, pVect2, qty_ptr);
 }
 
 #if defined(HNSWLIB_AVX_FUNCS)
@@ -77,7 +102,7 @@ InnerProductSIMD4ExtAVX(const void *pVect1v, const void *pVect2v, const void *qt
 HNSWLIB_TARGET_AVX
 static float
 InnerProductDistanceSIMD4ExtAVX(const void *pVect1v, const void *pVect2v, const void *qty_ptr) {
-    return 1.0f - InnerProductSIMD4ExtAVX(pVect1v, pVect2v, qty_ptr);
+    return FiniteInnerProductDistance(1.0f - InnerProductSIMD4ExtAVX(pVect1v, pVect2v, qty_ptr), pVect1v, pVect2v, qty_ptr);
 }
 
 #endif
@@ -142,7 +167,7 @@ InnerProductSIMD4ExtSSE(const void *pVect1v, const void *pVect2v, const void *qt
 
 static float
 InnerProductDistanceSIMD4ExtSSE(const void *pVect1v, const void *pVect2v, const void *qty_ptr) {
-    return 1.0f - InnerProductSIMD4ExtSSE(pVect1v, pVect2v, qty_ptr);
+    return FiniteInnerProductDistance(1.0f - InnerProductSIMD4ExtSSE(pVect1v, pVect2v, qty_ptr), pVect1v, pVect2v, qty_ptr);
 }
 
 #endif
@@ -208,7 +233,7 @@ InnerProductSIMD16ExtAVX512(const void *pVect1v, const void *pVect2v, const void
 HNSWLIB_TARGET_AVX512
 static float
 InnerProductDistanceSIMD16ExtAVX512(const void *pVect1v, const void *pVect2v, const void *qty_ptr) {
-    return 1.0f - InnerProductSIMD16ExtAVX512(pVect1v, pVect2v, qty_ptr);
+    return FiniteInnerProductDistance(1.0f - InnerProductSIMD16ExtAVX512(pVect1v, pVect2v, qty_ptr), pVect1v, pVect2v, qty_ptr);
 }
 
 #endif
@@ -255,7 +280,7 @@ InnerProductSIMD16ExtAVX(const void *pVect1v, const void *pVect2v, const void *q
 HNSWLIB_TARGET_AVX
 static float
 InnerProductDistanceSIMD16ExtAVX(const void *pVect1v, const void *pVect2v, const void *qty_ptr) {
-    return 1.0f - InnerProductSIMD16ExtAVX(pVect1v, pVect2v, qty_ptr);
+    return FiniteInnerProductDistance(1.0f - InnerProductSIMD16ExtAVX(pVect1v, pVect2v, qty_ptr), pVect1v, pVect2v, qty_ptr);
 }
 
 #endif
@@ -309,7 +334,7 @@ InnerProductSIMD16ExtSSE(const void *pVect1v, const void *pVect2v, const void *q
 
 static float
 InnerProductDistanceSIMD16ExtSSE(const void *pVect1v, const void *pVect2v, const void *qty_ptr) {
-    return 1.0f - InnerProductSIMD16ExtSSE(pVect1v, pVect2v, qty_ptr);
+    return FiniteInnerProductDistance(1.0f - InnerProductSIMD16ExtSSE(pVect1v, pVect2v, qty_ptr), pVect1v, pVect2v, qty_ptr);
 }
 
 #endif
@@ -330,7 +355,7 @@ InnerProductDistanceSIMD16ExtResiduals(const void *pVect1v, const void *pVect2v,
 
     size_t qty_left = qty - qty16;
     float res_tail = InnerProduct(pVect1, pVect2, &qty_left);
-    return 1.0f - (res + res_tail);
+    return FiniteInnerProductDistance(1.0f - (res + res_tail), pVect1v, pVect2v, qty_ptr);
 }
 
 static float
@@ -345,7 +370,7 @@ InnerProductDistanceSIMD4ExtResiduals(const void *pVect1v, const void *pVect2v, 
     float *pVect2 = (float *) pVect2v + qty4;
     float res_tail = InnerProduct(pVect1, pVect2, &qty_left);
 
-    return 1.0f - (res + res_tail);
+    return FiniteInnerProductDistance(1.0f - (res + res_tail), pVect1v, pVect2v, qty_ptr);
 }
 #endif
 
