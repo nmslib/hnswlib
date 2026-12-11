@@ -67,6 +67,11 @@ Description of the algorithm parameters can be found in [ALGO_PARAMS.md](ALGO_PA
 |Inner product     |'ip'             | d = 1.0 - sum(Ai\*Bi)   |
 |Cosine distance   |'cosine'         | d = 1.0 - sum(Ai\*Bi) / sqrt(sum(Ai\*Ai) * sum(Bi\*Bi))|
 
+For `ip`, finite float32 vectors can have inner products outside the float32 range.
+Non-finite intermediate distances are recomputed in double precision and clamped to
+`[-FLT_MAX, FLT_MAX]`. Saturation introduces ties, so ordering among saturated
+distances cannot preserve the ranking of unbounded double-precision products.
+
 Note that inner product is not an actual metric. An element can be closer to some other element than to itself. That allows some speedup if you remove all elements that are not the closest to themselves from the index.
 
 For other spaces use the nmslib library https://github.com/nmslib/nmslib. 
