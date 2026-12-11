@@ -4,7 +4,8 @@ on: [push, pull_request]
 
 jobs:
   python:
-    runs-on: ${{ matrix.os }}-latest
+    # setup-python publishes Python 3.9 for Ubuntu 24.04, not Ubuntu 26.04.
+    runs-on: ${{ matrix.os == 'ubuntu' && matrix.python-version == '3.9' && 'ubuntu-24.04' || format('{0}-latest', matrix.os) }}
     strategy:
       matrix:
         os: [ubuntu, windows, macos]

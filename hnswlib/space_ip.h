@@ -1,17 +1,32 @@
 #pragma once
 #include "hnswlib.h"
 #include <algorithm>
-#include <cmath>
+#include <cstdint>
+#include <cstring>
 #include <limits>
 
 namespace hnswlib {
+
+// Floating-point classification may be folded away under -ffast-math. Inspect
+// the IEEE-754 exponent through memcpy, which also avoids type-aliasing UB.
+static bool
+IsFiniteInnerProductFloat(float value) {
+    static_assert(sizeof(float) == sizeof(uint32_t), "Inner products require float32");
+    uint32_t bits;
+    std::memcpy(&bits, &value, sizeof(bits));
+    // Clang can recover a floating-point classification from the integer mask
+    // and fold it under finite-math assumptions. A volatile integer reload
+    // keeps this check independent of those assumptions.
+    volatile uint32_t stored_bits = bits;
+    return (stored_bits & UINT32_C(0x7f800000)) != UINT32_C(0x7f800000);
+}
 
 // Keep the ordinary float/SIMD path unchanged. Recompute overflowed
 // distances in double precision before saturating the float return value.
 static float
 FiniteInnerProductDistance(float distance, const void *pVect1, const void *pVect2,
                            const void *qty_ptr) {
-    if (std::isfinite(distance))
+    if (IsFiniteInnerProductFloat(distance))
         return distance;
     const float *a = static_cast<const float *>(pVect1);
     const float *b = static_cast<const float *>(pVect2);
@@ -19,7 +34,7 @@ FiniteInnerProductDistance(float distance, const void *pVect1, const void *pVect
     double product = 0;
     for (size_t i = 0; i < qty; ++i) {
         // Preserve existing behavior for non-finite input vectors.
-        if (!std::isfinite(a[i]) || !std::isfinite(b[i]))
+        if (!IsFiniteInnerProductFloat(a[i]) || !IsFiniteInnerProductFloat(b[i]))
             return distance;
         product += static_cast<double>(a[i]) * static_cast<double>(b[i]);
     }
