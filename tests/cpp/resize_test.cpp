@@ -1,4 +1,5 @@
 #include <iostream>
+#include <sstream>
 #include <vector>
 #include <random>
 #include <cassert>
@@ -65,7 +66,37 @@ void TestRandomSelf() {
     std::cout << "Resize test completed successfully!" << std::endl;
 }
 
+void TestSmallIndexLabelLocks() {
+    hnswlib::L2Space space(1);
+    hnswlib::HierarchicalNSW<float> index(&space, 1);
+    assert(index.label_op_locks_.size() == 1);
+
+    const hnswlib::labeltype first_label = 65535;
+    const hnswlib::labeltype second_label = first_label + 16;
+    float first = 1, second = 2;
+    index.addPoint(&first, first_label);
+    index.resizeIndex(9);
+    assert(index.label_op_locks_.size() == 16);
+    index.addPoint(&second, second_label);
+    index.resizeIndex(2);
+    assert(index.label_op_locks_.size() == 2);
+    index.markDelete(first_label);
+    assert(index.searchKnn(&first, 1).top().second == second_label);
+    index.unmarkDelete(first_label);
+    assert(index.getDataByLabel<float>(first_label)[0] == first);
+
+    std::stringstream saved;
+    auto save_status = index.saveIndexNoExceptions(saved);
+    assert(save_status.ok());
+    hnswlib::HierarchicalNSW<float> restored(&space);
+    auto load_status = restored.loadIndexNoExceptions(saved, &space, 3);
+    assert(load_status.ok());
+    assert(restored.label_op_locks_.size() == 4);
+    assert(restored.getDataByLabel<float>(second_label)[0] == second);
+}
+
 int main() {
+  TestSmallIndexLabelLocks();
   TestRandomSelf();
   std::cout << "\nAll test runs completed successfully!" << std::endl;
   return 0;
