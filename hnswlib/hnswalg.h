@@ -99,7 +99,7 @@ class HierarchicalNSW : public AlgorithmInterface<dist_t> {
         size_t ef_construction = 200,
         size_t random_seed = 100,
         bool allow_replace_deleted = false)
-        : label_op_locks_(MAX_LABEL_OPERATION_LOCKS),
+        : label_op_locks_(labelLockCount(max_elements)),
             link_list_locks_(max_elements),
             element_levels_(max_elements),
             allow_replace_deleted_(allow_replace_deleted) {
@@ -188,8 +188,7 @@ class HierarchicalNSW : public AlgorithmInterface<dist_t> {
 
 
     inline std::mutex& getLabelOpMutex(labeltype label) const {
-        // calculate hash
-        size_t lock_id = label & (MAX_LABEL_OPERATION_LOCKS - 1);
+        size_t lock_id = label & (label_op_locks_.size() - 1);
         return label_op_locks_[lock_id];
     }
 
@@ -677,6 +676,9 @@ class HierarchicalNSW : public AlgorithmInterface<dist_t> {
         element_levels_.resize(new_max_elements);
 
         std::vector<std::mutex>(new_max_elements).swap(link_list_locks_);
+        const size_t lock_count = labelLockCount(new_max_elements);
+        if (lock_count != label_op_locks_.size())
+            std::vector<std::mutex>(lock_count).swap(label_op_locks_);
 
         // Reallocate base layer
         char * data_level0_memory_new = (char *) realloc(data_level0_memory_, new_max_elements * size_data_per_element_);
@@ -868,7 +870,7 @@ class HierarchicalNSW : public AlgorithmInterface<dist_t> {
 
         size_links_level0_ = maxM0_ * sizeof(tableint) + sizeof(linklistsizeint);
         std::vector<std::mutex>(max_elements).swap(link_list_locks_);
-        std::vector<std::mutex>(MAX_LABEL_OPERATION_LOCKS).swap(label_op_locks_);
+        std::vector<std::mutex>(labelLockCount(max_elements)).swap(label_op_locks_);
 
         visited_list_pool_.reset(new VisitedListPool(1, max_elements));
 
@@ -1571,6 +1573,14 @@ class HierarchicalNSW : public AlgorithmInterface<dist_t> {
     }
 
 private:
+
+    static size_t labelLockCount(size_t capacity) {
+        // A power of two keeps label-to-lock lookup a mask for every index size.
+        size_t count = 1;
+        while (count < capacity && count < MAX_LABEL_OPERATION_LOCKS)
+            count *= 2;
+        return count;
+    }
 
     /*
     * Uses the last 16 bits of the memory for the linked list size to store the mark,
