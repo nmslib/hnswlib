@@ -319,7 +319,7 @@ class Index {
             if (ids_numpy.ndim == 0) {
                 throw std::invalid_argument("get_items accepts a list of indices and returns a list of vectors");
             } else {
-                std::vector<size_t> ids1(ids_numpy.shape[0]);
+                std::vector<size_t> ids1(ids_numpy.size);
                 for (size_t i = 0; i < ids1.size(); i++) {
                     ids1[i] = items.data()[i];
                 }
