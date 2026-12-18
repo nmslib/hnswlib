@@ -6,6 +6,17 @@ import hnswlib
 
 
 class RandomSelfTestCase(unittest.TestCase):
+    def testGetItemsFromBatchedQuery(self):
+        data = np.array([[0, 0], [1, 0], [5, 0], [6, 0]], dtype=np.float32)
+        index = hnswlib.Index(space='l2', dim=2)
+        index.init_index(max_elements=len(data))
+        index.add_items(data)
+
+        labels, _ = index.knn_query(data[[0, 3]], k=2)
+        expected = data[labels.ravel()]
+        np.testing.assert_array_equal(index.get_items(labels), expected)
+        self.assertEqual(index.get_items(labels, return_type="list"), expected.tolist())
+
     def testGettingItems(self):
         print("\n**** Getting the data by label test ****\n")
 
