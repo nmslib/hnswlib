@@ -155,6 +155,13 @@ class BruteforceSearch : public AlgorithmInterface<dist_t> {
             if (!output.good()) {
               return Status("Failed writing vector data");
             }
+
+            // The last writes may still be buffered, and their errors only
+            // show up when the buffer is written out.
+            output.flush();
+            if (!output.good()) {
+                return Status("Failed flushing index data");
+            }
             return OkStatus();
         });
     }
@@ -165,7 +172,17 @@ class BruteforceSearch : public AlgorithmInterface<dist_t> {
         if (!output.is_open()) {
             return Status("Cannot save index: failed to open output file");
         }
-        return saveIndexNoExceptions(output);
+        Status status = saveIndexNoExceptions(output);
+        if (!status.ok()) {
+            return status;
+        }
+        // Some file systems report write errors only on close, and the
+        // ofstream destructor ignores them.
+        output.close();
+        if (!output.good()) {
+            return Status("Failed closing index file");
+        }
+        return OkStatus();
     }
 
 

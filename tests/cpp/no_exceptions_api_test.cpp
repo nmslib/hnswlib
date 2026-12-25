@@ -3,6 +3,7 @@
 #include <fstream>
 #include <ios>
 #include <ostream>
+#include <stdexcept>
 #include <streambuf>
 #include <string>
 #include <vector>
@@ -102,6 +103,56 @@ void testSaveIndexNoExceptionsDoesNotThrowOnWriteFailure() {
     assert(!status.ok());
 }
 
+// Accepts every write, like a buffer with free space, and fails when flushed.
+class FailingSyncBuf : public std::streambuf {
+ protected:
+    int overflow(int c) override { return traits_type::not_eof(c); }
+    std::streamsize xsputn(const char*, std::streamsize n) override { return n; }
+    int sync() override { return -1; }
+};
+
+template <typename Index>
+void testSaveIndexNoExceptionsReportsFlushFailure() {
+    const int dim = 4;
+    std::vector<float> a(dim, 1.0f);
+
+    hnswlib::L2Space space(dim);
+    Index index(&space, 8);
+    assert(index.addPointNoExceptions(a.data(), 1).ok());
+
+    FailingSyncBuf buf;
+    std::ostream out(&buf);
+    hnswlib::Status status = index.saveIndexNoExceptions(out);
+    assert(!status.ok());
+}
+
+#if defined(__linux__)
+// Writing to /dev/full always fails with "no space left on device". The index
+// is small enough to stay in the stream buffer until the file is flushed.
+template <typename Index>
+void testSaveIndexReportsFullDisk() {
+    const int dim = 4;
+    std::vector<float> a(dim, 1.0f);
+
+    hnswlib::L2Space space(dim);
+    Index index(&space, 8);
+    assert(index.addPointNoExceptions(a.data(), 1).ok());
+
+    hnswlib::Status status = index.saveIndexNoExceptions("/dev/full");
+    assert(!status.ok());
+
+#if defined(__EXCEPTIONS)
+    bool thrown = false;
+    try {
+        index.saveIndex("/dev/full");
+    } catch (const std::runtime_error&) {
+        thrown = true;
+    }
+    assert(thrown);
+#endif
+}
+#endif
+
 void testAddPointIntegerLevelIsNotReplaceDeleted() {
     const int dim = 4;
     std::vector<float> a(dim, 1.0f);
@@ -138,6 +189,12 @@ int main() {
     testBruteforceSaveIndexNoExceptionsDoesNotThrow();
     testLoadIndexNoExceptionsDoesNotClearOnUnopenedStream();
     testSaveIndexNoExceptionsDoesNotThrowOnWriteFailure();
+    testSaveIndexNoExceptionsReportsFlushFailure<hnswlib::HierarchicalNSW<float>>();
+    testSaveIndexNoExceptionsReportsFlushFailure<hnswlib::BruteforceSearch<float>>();
+#if defined(__linux__)
+    testSaveIndexReportsFullDisk<hnswlib::HierarchicalNSW<float>>();
+    testSaveIndexReportsFullDisk<hnswlib::BruteforceSearch<float>>();
+#endif
     testAddPointIntegerLevelIsNotReplaceDeleted();
     testSearchKnnCloserFirstIsConst();
     return 0;
