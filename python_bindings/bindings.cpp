@@ -1,4 +1,5 @@
 #include <iostream>
+#include <algorithm>
 #include <pybind11/functional.h>
 #include <pybind11/pybind11.h>
 #include <pybind11/numpy.h>
@@ -6,6 +7,8 @@
 #include "hnswlib.h"
 #include <thread>
 #include <atomic>
+#include <condition_variable>
+#include <mutex>
 #include <stdlib.h>
 #include <assert.h>
 
@@ -72,6 +75,65 @@ inline void ParallelFor(size_t start, size_t end, size_t numThreads, Function fn
         }
     }
 }
+
+
+/*
+ * Shared/exclusive lock that is granted in the order of the requests, so a
+ * continuous stream of shared owners cannot starve an exclusive one, or the
+ * other way around. std::shared_timed_mutex does not guarantee this, and it
+ * requires C++14.
+ *
+ * Python threads must release the GIL before waiting for this lock: the
+ * current owner may need the GIL to finish.
+ */
+class FairSharedMutex {
+    std::mutex mutex_;
+    std::condition_variable cv_;
+    size_t next_ticket_ = 0;  // ticket of the next request
+    size_t now_serving_ = 0;  // ticket of the request to be granted next
+    size_t num_shared_ = 0;  // current number of shared owners
+
+ public:
+    void lock_shared() {
+        std::unique_lock<std::mutex> l(mutex_);
+        const size_t ticket = next_ticket_++;
+        cv_.wait(l, [&] { return ticket == now_serving_; });
+        num_shared_++;
+        now_serving_++;
+        cv_.notify_all();
+    }
+
+    void unlock_shared() {
+        std::unique_lock<std::mutex> l(mutex_);
+        num_shared_--;
+        cv_.notify_all();
+    }
+
+    void lock() {
+        std::unique_lock<std::mutex> l(mutex_);
+        const size_t ticket = next_ticket_++;
+        cv_.wait(l, [&] { return ticket == now_serving_ && num_shared_ == 0; });
+    }
+
+    // lock() does not advance now_serving_, so all later requests wait until this call
+    void unlock() {
+        std::unique_lock<std::mutex> l(mutex_);
+        now_serving_++;
+        cv_.notify_all();
+    }
+};
+
+
+// std::shared_lock requires C++14
+class SharedLockGuard {
+    FairSharedMutex& mutex_;
+
+ public:
+    explicit SharedLockGuard(FairSharedMutex& mutex) : mutex_(mutex) { mutex_.lock_shared(); }
+    ~SharedLockGuard() { mutex_.unlock_shared(); }
+    SharedLockGuard(const SharedLockGuard&) = delete;
+    SharedLockGuard& operator=(const SharedLockGuard&) = delete;
+};
 
 
 inline void assert_true(bool expr, const std::string & msg) {
@@ -161,6 +223,10 @@ class Index {
     hnswlib::labeltype cur_l;
     hnswlib::HierarchicalNSW<dist_t>* appr_alg;
     hnswlib::SpaceInterface<float>* l2space;
+
+    // shared: addItems, exclusive: checkIntegrity and repairOrphans, which need a graph without partially added elements
+    FairSharedMutex graph_mutex;
+    std::mutex first_element_mutex;  // protects ep_added in addItems
 
 
     Index(const std::string &space_name, const int dim) : space_name(space_name), dim(dim) {
@@ -270,21 +336,27 @@ class Index {
         std::vector<size_t> ids = get_input_ids_and_check_shapes(ids_, rows);
 
         {
+            py::gil_scoped_release l;
+            SharedLockGuard graph_lock(graph_mutex);
+
             int start = 0;
-            if (!ep_added) {
-                size_t id = ids.size() ? ids.at(0) : (cur_l);
-                float* vector_data = (float*)items.data(0);
-                std::vector<float> norm_array(dim);
-                if (normalize) {
-                    normalize_vector(vector_data, norm_array.data());
-                    vector_data = norm_array.data();
+            {
+                // the first element has to be added before the others
+                std::unique_lock<std::mutex> first_element_lock(first_element_mutex);
+                if (!ep_added) {
+                    size_t id = ids.size() ? ids.at(0) : (cur_l);
+                    float* vector_data = (float*)items.data(0);
+                    std::vector<float> norm_array(dim);
+                    if (normalize) {
+                        normalize_vector(vector_data, norm_array.data());
+                        vector_data = norm_array.data();
+                    }
+                    appr_alg->addPoint((void*)vector_data, (size_t)id, replace_deleted);
+                    start = 1;
+                    ep_added = true;
                 }
-                appr_alg->addPoint((void*)vector_data, (size_t)id, replace_deleted);
-                start = 1;
-                ep_added = true;
             }
 
-            py::gil_scoped_release l;
             if (normalize == false) {
                 ParallelFor(start, rows, num_threads, [&](size_t row, size_t threadId) {
                     size_t id = ids.size() ? ids.at(row) : (cur_l + row);
@@ -328,8 +400,12 @@ class Index {
         }
 
         std::vector<std::vector<data_t>> data;
-        for (auto id : ids) {
-            data.push_back(appr_alg->template getDataByLabel<data_t>(id));
+        {
+            // release the GIL: the copy loop does not touch Python objects
+            py::gil_scoped_release release_for_copy_loop;
+            for (auto id : ids) {
+                data.push_back(appr_alg->template getDataByLabel<data_t>(id));
+            }
         }
         if (return_type == "list") {
             return py::cast(data);
@@ -722,6 +798,302 @@ class Index {
     size_t getCurrentCount() const {
         return appr_alg->cur_element_count;
     }
+
+
+    py::dict checkIntegrity() {
+        /**
+         * Same checks as HierarchicalNSW::checkIntegrity(), but problems are
+         * returned to the caller instead of failing an assert.
+         *
+         * Returns a dict with:
+         *   - valid: bool - whether integrity check passed
+         *   - connections_checked: int - total connections verified
+         *   - element_count: int - number of elements in index (not set if the index is not initialized)
+         *   - min_inbound: int - minimum inbound connections per node
+         *   - max_inbound: int - maximum inbound connections per node
+         *   - errors: list[str] - list of any errors found
+         */
+        if (!appr_alg) {
+            return py::dict(
+                "valid"_a = false,
+                "connections_checked"_a = 0,
+                "min_inbound"_a = 0,
+                "max_inbound"_a = 0,
+                "errors"_a = py::list(py::cast(std::vector<std::string>{"Index not initialized"}))
+            );
+        }
+
+        std::vector<std::string> errors;
+        int connections_checked = 0;
+        int min_inbound = 0, max_inbound = 0;
+        size_t n = 0;
+
+        {
+            // release the GIL: the scan does not touch Python objects
+            py::gil_scoped_release release_for_scan;
+            // wait for running addItems calls and block new ones
+            std::unique_lock<FairSharedMutex> graph_lock(graph_mutex);
+
+            n = appr_alg->cur_element_count;
+            std::vector<int> inbound_connections_num(n, 0);
+            for (size_t i = 0; i < n; i++) {
+                for (int l = 0; l <= appr_alg->element_levels_[i]; l++) {
+                    hnswlib::linklistsizeint *ll_cur = appr_alg->get_linklist_at_level(i, l);
+                    int size = appr_alg->getListCount(ll_cur);
+                    hnswlib::tableint *data = (hnswlib::tableint *) (ll_cur + 1);
+                    std::unordered_set<hnswlib::tableint> s;
+
+                    for (int j = 0; j < size; j++) {
+                        // Check: connection points to valid element
+                        if (data[j] >= n) {
+                            errors.push_back("Element " + std::to_string(i) + " at level " +
+                                std::to_string(l) + " has invalid connection to " + std::to_string(data[j]));
+                        }
+                        // Check: no self-loops
+                        if (data[j] == i) {
+                            errors.push_back("Element " + std::to_string(i) + " at level " +
+                                std::to_string(l) + " has self-loop");
+                        }
+                        // Track for duplicate check
+                        if (s.find(data[j]) != s.end()) {
+                            errors.push_back("Element " + std::to_string(i) + " at level " +
+                                std::to_string(l) + " has duplicate connection to " + std::to_string(data[j]));
+                        }
+                        s.insert(data[j]);
+                        if (data[j] < n) {
+                            inbound_connections_num[data[j]]++;
+                        }
+                        connections_checked++;
+                    }
+                }
+            }
+
+            // Check for orphan nodes (no inbound connections)
+            if (n > 1) {
+                min_inbound = inbound_connections_num[0];
+                max_inbound = inbound_connections_num[0];
+                for (size_t i = 0; i < n; i++) {
+                    if (inbound_connections_num[i] == 0) {
+                        errors.push_back("Element " + std::to_string(i) + " has no inbound connections (orphan)");
+                    }
+                    min_inbound = std::min(inbound_connections_num[i], min_inbound);
+                    max_inbound = std::max(inbound_connections_num[i], max_inbound);
+                }
+            }
+        }
+
+        py::list error_list;
+        for (const auto& err : errors) {
+            error_list.append(err);
+        }
+
+        return py::dict(
+            "valid"_a = errors.empty(),
+            "connections_checked"_a = connections_checked,
+            "element_count"_a = n,
+            "min_inbound"_a = min_inbound,
+            "max_inbound"_a = max_inbound,
+            "errors"_a = error_list
+        );
+    }
+
+
+    py::dict repairOrphans() {
+        /**
+         * Repairs orphans: elements with no inbound connections. A search
+         * cannot reach them, unless they are the entry point.
+         *
+         * Each orphan is added to the level 0 link list of one of its own
+         * neighbors or, if none can take it, of another element. If that list
+         * is full, the orphan replaces the entry with the most inbound
+         * connections, and only if that entry has more than one, so an
+         * eviction cannot create a new orphan. The criterion is the inbound
+         * count and not the distance: evicting the farthest entry could remove
+         * its only inbound connection and create a new orphan, so the repair
+         * may not converge.
+         *
+         * Runs at most cur_element_count + 1 passes and stops early if a pass
+         * makes no progress. Orphans that could not be repaired are reported
+         * by valid == false.
+         *
+         * WARNING: only addItems, checkIntegrity and other repairOrphans calls
+         * are blocked while the link lists are modified, so it is not
+         * thread-safe with searches or other operations on the same index.
+         *
+         * Returns a dict with:
+         *   - orphans_before: int - orphan count before the repair
+         *   - orphans_after: int - orphan count after the repair
+         *   - repaired_count: int - orphans_before - orphans_after
+         *   - passes_used: int - number of repair passes actually run
+         *   - forced_evictions: int - number of link list entries replaced by an orphan
+         *   - valid: bool - whether orphans_after == 0
+         */
+        if (!appr_alg) {
+            return py::dict(
+                "orphans_before"_a = (size_t)0,
+                "orphans_after"_a = (size_t)0,
+                "repaired_count"_a = (size_t)0,
+                "passes_used"_a = (size_t)0,
+                "forced_evictions"_a = (size_t)0,
+                "valid"_a = false
+            );
+        }
+
+        size_t orphans_before = 0;
+        size_t forced_evictions = 0;
+        size_t passes_used = 0;
+        size_t orphans_after = 0;
+
+        {
+            // release the GIL: the repair does not touch Python objects
+            py::gil_scoped_release release_for_repair;
+            // wait for running addItems calls and block new ones
+            std::unique_lock<FairSharedMutex> graph_lock(graph_mutex);
+
+            const size_t n = appr_alg->cur_element_count;
+            const size_t maxM0 = appr_alg->maxM0_;
+            const size_t max_passes = n + 1;
+
+            std::vector<int> inbound(n, 0);
+            // a single element cannot have connections, it is not an orphan
+            if (n == 1) inbound[0] = 1;
+            for (size_t i = 0; i < n; i++) {
+                for (int l = 0; l <= appr_alg->element_levels_[i]; l++) {
+                    hnswlib::linklistsizeint *ll = appr_alg->get_linklist_at_level((hnswlib::tableint)i, l);
+                    int size = appr_alg->getListCount(ll);
+                    hnswlib::tableint *data = (hnswlib::tableint *) (ll + 1);
+                    for (int j = 0; j < size; j++) {
+                        if ((size_t)data[j] < n) {
+                            inbound[data[j]]++;
+                        }
+                    }
+                }
+            }
+
+            for (size_t i = 0; i < n; i++) {
+                if (inbound[i] == 0) orphans_before++;
+            }
+
+            for (size_t pass = 0; pass < max_passes; pass++) {
+                std::vector<hnswlib::tableint> orphans;
+                for (size_t i = 0; i < n; i++) {
+                    if (inbound[i] == 0) orphans.push_back((hnswlib::tableint) i);
+                }
+                if (orphans.empty()) break;
+
+                passes_used = pass + 1;
+                bool progress = false;
+
+                // Adds o to the level 0 link list of anchor, evicting an entry with
+                // inbound > 1 if the list is full. Returns true if o was connected.
+                auto try_connect = [&](hnswlib::tableint o, hnswlib::tableint anchor) -> bool {
+                    if (anchor == o) return false;
+                    // ids read from link lists can be out of range if the
+                    // loaded index is corrupted
+                    if ((size_t) anchor >= n) return false;
+
+                    hnswlib::linklistsizeint *ll_anchor = appr_alg->get_linklist0(anchor);
+                    int sz_anchor = appr_alg->getListCount(ll_anchor);
+                    hnswlib::tableint *data_anchor = (hnswlib::tableint *) (ll_anchor + 1);
+
+                    for (int j = 0; j < sz_anchor; j++) {
+                        if (data_anchor[j] == o) return false;  // already present
+                    }
+
+                    if ((size_t) sz_anchor < maxM0) {
+                        data_anchor[sz_anchor] = o;
+                        appr_alg->setListCount(ll_anchor, sz_anchor + 1);
+                        inbound[o]++;
+                        return true;
+                    }
+
+                    int victim_idx = -1;
+                    int victim_inbound = 0;
+                    for (int j = 0; j < sz_anchor; j++) {
+                        hnswlib::tableint cand = data_anchor[j];
+                        // can be out of range too, see above
+                        if ((size_t) cand >= n) continue;
+                        if (inbound[cand] > 1 && inbound[cand] > victim_inbound) {
+                            victim_inbound = inbound[cand];
+                            victim_idx = j;
+                        }
+                    }
+                    if (victim_idx >= 0) {
+                        hnswlib::tableint victim = data_anchor[victim_idx];
+                        data_anchor[victim_idx] = o;
+                        inbound[victim]--;
+                        inbound[o]++;
+                        forced_evictions++;
+                        return true;
+                    }
+                    return false;  // list is full and no entry can be evicted
+                };
+
+                for (hnswlib::tableint o : orphans) {
+                    if (inbound[o] > 0) continue;  // already connected
+
+                    hnswlib::linklistsizeint *ll0_o = appr_alg->get_linklist0(o);
+                    int sz0_o = appr_alg->getListCount(ll0_o);
+                    hnswlib::tableint *data0_o = (hnswlib::tableint *) (ll0_o + 1);
+
+                    bool connected = false;
+                    for (int j = 0; j < sz0_o && !connected; j++) {
+                        connected = try_connect(o, data0_o[j]);
+                    }
+
+                    if (!connected) {
+                        // None of the neighbors of o can take it: try all other
+                        // elements, closest first. This can fail too, then o
+                        // stays an orphan and is counted in orphans_after.
+                        std::vector<std::pair<dist_t, hnswlib::tableint>> by_distance;
+                        by_distance.reserve(n - 1);
+                        for (size_t k = 0; k < n; k++) {
+                            if ((hnswlib::tableint) k == o) continue;
+                            dist_t d = appr_alg->fstdistfunc_(
+                                appr_alg->getDataByInternalId(o),
+                                appr_alg->getDataByInternalId((hnswlib::tableint) k),
+                                appr_alg->dist_func_param_);
+                            by_distance.emplace_back(d, (hnswlib::tableint) k);
+                        }
+                        std::sort(by_distance.begin(), by_distance.end(),
+                            [](const std::pair<dist_t, hnswlib::tableint> &a,
+                               const std::pair<dist_t, hnswlib::tableint> &b) {
+                                return a.first < b.first;
+                            });
+
+                        for (auto &pr : by_distance) {
+                            if (try_connect(o, pr.second)) {
+                                connected = true;
+                                break;
+                            }
+                        }
+                    }
+
+                    if (connected) {
+                        progress = true;
+                    }
+                }
+
+                if (!progress) {
+                    // nothing was connected, so another pass would not help
+                    break;
+                }
+            }
+
+            for (size_t i = 0; i < n; i++) {
+                if (inbound[i] == 0) orphans_after++;
+            }
+        }
+
+        return py::dict(
+            "orphans_before"_a = orphans_before,
+            "orphans_after"_a = orphans_after,
+            "repaired_count"_a = orphans_before - orphans_after,
+            "passes_used"_a = passes_used,
+            "forced_evictions"_a = forced_evictions,
+            "valid"_a = (orphans_after == 0)
+        );
+    }
 };
 
 template<typename dist_t, typename data_t = float>
@@ -935,6 +1307,7 @@ class BFIndex {
 PYBIND11_PLUGIN(hnswlib) {
         py::module m("hnswlib");
 
+        // methods bound with call_guard<gil_scoped_release> do not touch Python objects
         py::class_<Index<float>>(m, "Index")
         .def(py::init(&Index<float>::createFromParams), py::arg("params"))
            /* WARNING: Index::createFromIndex is not thread-safe with Index::addItems */
@@ -946,7 +1319,8 @@ PYBIND11_PLUGIN(hnswlib) {
             py::arg("M") = 16,
             py::arg("ef_construction") = 200,
             py::arg("random_seed") = 100,
-            py::arg("allow_replace_deleted") = false)
+            py::arg("allow_replace_deleted") = false,
+            py::call_guard<py::gil_scoped_release>())
         .def("knn_query",
             &Index<float>::knnQuery_return_numpy,
             py::arg("data"),
@@ -960,21 +1334,52 @@ PYBIND11_PLUGIN(hnswlib) {
             py::arg("num_threads") = -1,
             py::arg("replace_deleted") = false)
         .def("get_items", &Index<float>::getData, py::arg("ids") = py::none(), py::arg("return_type") = "numpy")
-        .def("get_ids_list", &Index<float>::getIdsList)
+        .def("get_ids_list", &Index<float>::getIdsList, py::call_guard<py::gil_scoped_release>())
         .def("set_ef", &Index<float>::set_ef, py::arg("ef"))
         .def("set_num_threads", &Index<float>::set_num_threads, py::arg("num_threads"))
         .def("index_file_size", &Index<float>::indexFileSize)
-        .def("save_index", &Index<float>::saveIndex, py::arg("path_to_index"))
+        .def("save_index", &Index<float>::saveIndex, py::arg("path_to_index"),
+            py::call_guard<py::gil_scoped_release>())
         .def("load_index",
             &Index<float>::loadIndex,
             py::arg("path_to_index"),
             py::arg("max_elements") = 0,
-            py::arg("allow_replace_deleted") = false)
-        .def("mark_deleted", &Index<float>::markDeleted, py::arg("label"))
+            py::arg("allow_replace_deleted") = false,
+            py::call_guard<py::gil_scoped_release>())
+        .def("mark_deleted", &Index<float>::markDeleted, py::arg("label"),
+            py::call_guard<py::gil_scoped_release>())
         .def("unmark_deleted", &Index<float>::unmarkDeleted, py::arg("label"))
-        .def("resize_index", &Index<float>::resizeIndex, py::arg("new_size"))
+        .def("resize_index", &Index<float>::resizeIndex, py::arg("new_size"),
+            py::call_guard<py::gil_scoped_release>())
         .def("get_max_elements", &Index<float>::getMaxElements)
         .def("get_current_count", &Index<float>::getCurrentCount)
+        .def("check_integrity", &Index<float>::checkIntegrity,
+            "Check index integrity and return detailed results.\n"
+            "Thread-safe with add_items and knn_query on the same index. Waits for\n"
+            "running add_items calls, and blocks new ones until it is done.\n\n"
+            "Returns a dict with:\n"
+            "  - valid: bool - whether integrity check passed\n"
+            "  - connections_checked: int - total connections verified\n"
+            "  - element_count: int - number of elements in index (not set if the index is not initialized)\n"
+            "  - min_inbound: int - minimum inbound connections per node\n"
+            "  - max_inbound: int - maximum inbound connections per node\n"
+            "  - errors: list[str] - list of any errors found\n")
+        .def("repair_orphans", &Index<float>::repairOrphans,
+            "Repair orphans: elements with no inbound connections.\n\n"
+            "Adds each orphan to the level 0 link list of one of its\n"
+            "neighbors, or of another element if no neighbor can take it.\n"
+            "If the list is full, an entry that has other inbound\n"
+            "connections is replaced. Runs at most element count + 1 passes.\n"
+            "Thread-safe with add_items and check_integrity on the same index, but\n"
+            "not with knn_query or other operations. Waits for running add_items\n"
+            "calls, and blocks new ones until it is done.\n\n"
+            "Returns a dict with:\n"
+            "  - orphans_before: int - orphan count before the repair\n"
+            "  - orphans_after: int - orphan count after the repair\n"
+            "  - repaired_count: int - orphans_before - orphans_after\n"
+            "  - passes_used: int - number of repair passes actually run\n"
+            "  - forced_evictions: int - number of link list entries replaced by an orphan\n"
+            "  - valid: bool - whether orphans_after == 0\n")
         .def_readonly("space", &Index<float>::space_name)
         .def_readonly("dim", &Index<float>::dim)
         .def_readwrite("num_threads", &Index<float>::num_threads_default)
@@ -1026,8 +1431,10 @@ PYBIND11_PLUGIN(hnswlib) {
         .def("add_items", &BFIndex<float>::addItems, py::arg("data"), py::arg("ids") = py::none())
         .def("delete_vector", &BFIndex<float>::deleteVector, py::arg("label"))
         .def("set_num_threads", &BFIndex<float>::set_num_threads, py::arg("num_threads"))
-        .def("save_index", &BFIndex<float>::saveIndex, py::arg("path_to_index"))
-        .def("load_index", &BFIndex<float>::loadIndex, py::arg("path_to_index"), py::arg("max_elements") = 0)
+        .def("save_index", &BFIndex<float>::saveIndex, py::arg("path_to_index"),
+            py::call_guard<py::gil_scoped_release>())
+        .def("load_index", &BFIndex<float>::loadIndex, py::arg("path_to_index"), py::arg("max_elements") = 0,
+            py::call_guard<py::gil_scoped_release>())
         .def("__repr__", [](const BFIndex<float> &a) {
             return "<hnswlib.BFIndex(space='" + a.space_name + "', dim="+std::to_string(a.dim)+")>";
         })

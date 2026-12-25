@@ -84,7 +84,7 @@ For other spaces use the nmslib library https://github.com/nmslib/nmslib.
       - If index already has the elements with the same labels, their features will be updated. Note that update procedure is slower than insertion of a new element, but more memory- and query-efficient.
     * `replace_deleted` replaces deleted elements. Note it allows to save memory.
       - to use it `init_index` should be called with `allow_replace_deleted=True`
-    * Thread-safe with other `add_items` calls, but not with `knn_query`.
+    * Thread-safe with other `add_items` calls, `check_integrity` and `repair_orphans`, but not with `knn_query`.
     
 * `mark_deleted(label)`  - marks the element as deleted, so it will be omitted from search results. Throws an exception if it is already deleted.
 
@@ -116,6 +116,12 @@ For other spaces use the nmslib library https://github.com/nmslib/nmslib.
 * `get_max_elements()` - returns the current capacity of the index
 
 * `get_current_count()` - returns the current number of element stored in the index
+
+* `check_integrity()` - checks the links of the graph and returns a dict: `valid`, `connections_checked`, `element_count`, `min_inbound` and `max_inbound` (number of inbound connections per element) and `errors` (list of the problems found, including orphans: elements without inbound connections).
+    * Thread-safe with `add_items` and `knn_query` calls. It waits for running `add_items` calls and blocks new ones until it is done.
+
+* `repair_orphans()` - connects orphans (elements without inbound connections, which a search cannot reach unless they are the entry point) to the graph and returns a dict: `orphans_before`, `orphans_after`, `repaired_count`, `passes_used`, `forced_evictions` (number of links replaced) and `valid` (`True` if no orphans are left).
+    * Thread-safe with `add_items` and `check_integrity` calls, but not with `knn_query`. It waits for running `add_items` calls and blocks new ones until it is done.
 
 Read-only properties of `hnswlib.Index` class:
 
