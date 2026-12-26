@@ -25,33 +25,49 @@ L2Sqr(const void *pVect1v, const void *pVect2v, const void *qty_ptr) {
 HNSWLIB_TARGET_AVX512
 static float
 L2SqrSIMD16ExtAVX512(const void *pVect1v, const void *pVect2v, const void *qty_ptr) {
-    float *pVect1 = (float *) pVect1v;
-    float *pVect2 = (float *) pVect2v;
-    size_t qty = *((size_t *) qty_ptr);
-    float PORTABLE_ALIGN64 TmpRes[16];
+    const float *pVect1 = (const float *) pVect1v;
+    const float *pVect2 = (const float *) pVect2v;
+    size_t qty = *((const size_t *) qty_ptr);
     size_t qty16 = qty >> 4;
+    size_t qty64 = qty16 >> 2;
 
-    const float *pEnd1 = pVect1 + (qty16 << 4);
+    const float *pEnd64 = pVect1 + (qty64 << 6);
+    const float *pEnd16 = pVect1 + (qty16 << 4);
 
-    __m512 diff, v1, v2;
-    __m512 sum = _mm512_set1_ps(0);
+    __m512 sum0 = _mm512_setzero_ps();
+    if (pVect1 < pEnd64) {
+        __m512 sum1 = _mm512_setzero_ps();
+        __m512 sum2 = _mm512_setzero_ps();
+        __m512 sum3 = _mm512_setzero_ps();
 
-    while (pVect1 < pEnd1) {
-        v1 = _mm512_loadu_ps(pVect1);
-        pVect1 += 16;
-        v2 = _mm512_loadu_ps(pVect2);
-        pVect2 += 16;
-        diff = _mm512_sub_ps(v1, v2);
-        // sum = _mm512_fmadd_ps(diff, diff, sum);
-        sum = _mm512_add_ps(sum, _mm512_mul_ps(diff, diff));
+        do {
+            __m512 diff0 = _mm512_sub_ps(_mm512_loadu_ps(pVect1), _mm512_loadu_ps(pVect2));
+            sum0 = _mm512_fmadd_ps(diff0, diff0, sum0);
+
+            __m512 diff1 = _mm512_sub_ps(_mm512_loadu_ps(pVect1 + 16), _mm512_loadu_ps(pVect2 + 16));
+            sum1 = _mm512_fmadd_ps(diff1, diff1, sum1);
+
+            __m512 diff2 = _mm512_sub_ps(_mm512_loadu_ps(pVect1 + 32), _mm512_loadu_ps(pVect2 + 32));
+            sum2 = _mm512_fmadd_ps(diff2, diff2, sum2);
+
+            __m512 diff3 = _mm512_sub_ps(_mm512_loadu_ps(pVect1 + 48), _mm512_loadu_ps(pVect2 + 48));
+            sum3 = _mm512_fmadd_ps(diff3, diff3, sum3);
+
+            pVect1 += 64;
+            pVect2 += 64;
+        } while (pVect1 < pEnd64);
+
+        sum0 = _mm512_add_ps(_mm512_add_ps(sum0, sum1), _mm512_add_ps(sum2, sum3));
     }
 
-    _mm512_store_ps(TmpRes, sum);
-    float res = TmpRes[0] + TmpRes[1] + TmpRes[2] + TmpRes[3] + TmpRes[4] + TmpRes[5] + TmpRes[6] +
-            TmpRes[7] + TmpRes[8] + TmpRes[9] + TmpRes[10] + TmpRes[11] + TmpRes[12] +
-            TmpRes[13] + TmpRes[14] + TmpRes[15];
+    while (pVect1 < pEnd16) {
+        __m512 diff = _mm512_sub_ps(_mm512_loadu_ps(pVect1), _mm512_loadu_ps(pVect2));
+        sum0 = _mm512_fmadd_ps(diff, diff, sum0);
+        pVect1 += 16;
+        pVect2 += 16;
+    }
 
-    return (res);
+    return _mm512_reduce_add_ps(sum0);
 }
 #endif
 
@@ -61,35 +77,65 @@ L2SqrSIMD16ExtAVX512(const void *pVect1v, const void *pVect2v, const void *qty_p
 HNSWLIB_TARGET_AVX
 static float
 L2SqrSIMD16ExtAVX(const void *pVect1v, const void *pVect2v, const void *qty_ptr) {
-    float *pVect1 = (float *) pVect1v;
-    float *pVect2 = (float *) pVect2v;
-    size_t qty = *((size_t *) qty_ptr);
-    float PORTABLE_ALIGN32 TmpRes[8];
+    const float *pVect1 = (const float *) pVect1v;
+    const float *pVect2 = (const float *) pVect2v;
+    size_t qty = *((const size_t *) qty_ptr);
     size_t qty16 = qty >> 4;
+    size_t qty32 = qty16 >> 1;
 
-    const float *pEnd1 = pVect1 + (qty16 << 4);
+    const float *pEnd32 = pVect1 + (qty32 << 5);
+    const float *pEnd16 = pVect1 + (qty16 << 4);
 
-    __m256 diff, v1, v2;
-    __m256 sum = _mm256_set1_ps(0);
+    __m256 sum0 = _mm256_setzero_ps();
+    __m256 sum1 = _mm256_setzero_ps();
+    if (pVect1 < pEnd32) {
+        __m256 sum2 = _mm256_setzero_ps();
+        __m256 sum3 = _mm256_setzero_ps();
 
-    while (pVect1 < pEnd1) {
-        v1 = _mm256_loadu_ps(pVect1);
-        pVect1 += 8;
-        v2 = _mm256_loadu_ps(pVect2);
-        pVect2 += 8;
-        diff = _mm256_sub_ps(v1, v2);
-        sum = _mm256_add_ps(sum, _mm256_mul_ps(diff, diff));
+        do {
+            __m256 diff0 = _mm256_sub_ps(_mm256_loadu_ps(pVect1), _mm256_loadu_ps(pVect2));
+            __m256 diff1 = _mm256_sub_ps(_mm256_loadu_ps(pVect1 + 8), _mm256_loadu_ps(pVect2 + 8));
+            __m256 diff2 = _mm256_sub_ps(_mm256_loadu_ps(pVect1 + 16), _mm256_loadu_ps(pVect2 + 16));
+            __m256 diff3 = _mm256_sub_ps(_mm256_loadu_ps(pVect1 + 24), _mm256_loadu_ps(pVect2 + 24));
+#if defined(__FMA__)
+            sum0 = _mm256_fmadd_ps(diff0, diff0, sum0);
+            sum1 = _mm256_fmadd_ps(diff1, diff1, sum1);
+            sum2 = _mm256_fmadd_ps(diff2, diff2, sum2);
+            sum3 = _mm256_fmadd_ps(diff3, diff3, sum3);
+#else
+            sum0 = _mm256_add_ps(sum0, _mm256_mul_ps(diff0, diff0));
+            sum1 = _mm256_add_ps(sum1, _mm256_mul_ps(diff1, diff1));
+            sum2 = _mm256_add_ps(sum2, _mm256_mul_ps(diff2, diff2));
+            sum3 = _mm256_add_ps(sum3, _mm256_mul_ps(diff3, diff3));
+#endif
+            pVect1 += 32;
+            pVect2 += 32;
+        } while (pVect1 < pEnd32);
 
-        v1 = _mm256_loadu_ps(pVect1);
-        pVect1 += 8;
-        v2 = _mm256_loadu_ps(pVect2);
-        pVect2 += 8;
-        diff = _mm256_sub_ps(v1, v2);
-        sum = _mm256_add_ps(sum, _mm256_mul_ps(diff, diff));
+        sum0 = _mm256_add_ps(sum0, sum2);
+        sum1 = _mm256_add_ps(sum1, sum3);
     }
 
-    _mm256_store_ps(TmpRes, sum);
-    return TmpRes[0] + TmpRes[1] + TmpRes[2] + TmpRes[3] + TmpRes[4] + TmpRes[5] + TmpRes[6] + TmpRes[7];
+    if (pVect1 < pEnd16) {
+        __m256 diff0 = _mm256_sub_ps(_mm256_loadu_ps(pVect1), _mm256_loadu_ps(pVect2));
+        __m256 diff1 = _mm256_sub_ps(_mm256_loadu_ps(pVect1 + 8), _mm256_loadu_ps(pVect2 + 8));
+#if defined(__FMA__)
+        sum0 = _mm256_fmadd_ps(diff0, diff0, sum0);
+        sum1 = _mm256_fmadd_ps(diff1, diff1, sum1);
+#else
+        sum0 = _mm256_add_ps(sum0, _mm256_mul_ps(diff0, diff0));
+        sum1 = _mm256_add_ps(sum1, _mm256_mul_ps(diff1, diff1));
+#endif
+    }
+
+    __m256 sum = _mm256_add_ps(sum0, sum1);
+    __m128 hi = _mm256_extractf128_ps(sum, 1);
+    __m128 lo = _mm256_castps256_ps128(sum);
+    __m128 sum128 = _mm_add_ps(lo, hi);
+    __m128 shuf = _mm_movehl_ps(sum128, sum128);
+    __m128 sums = _mm_add_ps(sum128, shuf);
+    shuf = _mm_shuffle_ps(sums, sums, 0x1);
+    return _mm_cvtss_f32(_mm_add_ss(sums, shuf));
 }
 
 #endif
@@ -98,50 +144,41 @@ L2SqrSIMD16ExtAVX(const void *pVect1v, const void *pVect2v, const void *qty_ptr)
 
 static float
 L2SqrSIMD16ExtSSE(const void *pVect1v, const void *pVect2v, const void *qty_ptr) {
-    float *pVect1 = (float *) pVect1v;
-    float *pVect2 = (float *) pVect2v;
-    size_t qty = *((size_t *) qty_ptr);
-    float PORTABLE_ALIGN32 TmpRes[8];
+    const float *pVect1 = (const float *) pVect1v;
+    const float *pVect2 = (const float *) pVect2v;
+    size_t qty = *((const size_t *) qty_ptr);
     size_t qty16 = qty >> 4;
 
     const float *pEnd1 = pVect1 + (qty16 << 4);
 
-    __m128 diff, v1, v2;
-    __m128 sum = _mm_set1_ps(0);
+    __m128 sum0 = _mm_setzero_ps();
+    __m128 sum1 = _mm_setzero_ps();
+    __m128 sum2 = _mm_setzero_ps();
+    __m128 sum3 = _mm_setzero_ps();
 
     while (pVect1 < pEnd1) {
         //_mm_prefetch((char*)(pVect2 + 16), _MM_HINT_T0);
-        v1 = _mm_loadu_ps(pVect1);
-        pVect1 += 4;
-        v2 = _mm_loadu_ps(pVect2);
-        pVect2 += 4;
-        diff = _mm_sub_ps(v1, v2);
-        sum = _mm_add_ps(sum, _mm_mul_ps(diff, diff));
+        __m128 diff0 = _mm_sub_ps(_mm_loadu_ps(pVect1), _mm_loadu_ps(pVect2));
+        sum0 = _mm_add_ps(sum0, _mm_mul_ps(diff0, diff0));
 
-        v1 = _mm_loadu_ps(pVect1);
-        pVect1 += 4;
-        v2 = _mm_loadu_ps(pVect2);
-        pVect2 += 4;
-        diff = _mm_sub_ps(v1, v2);
-        sum = _mm_add_ps(sum, _mm_mul_ps(diff, diff));
+        __m128 diff1 = _mm_sub_ps(_mm_loadu_ps(pVect1 + 4), _mm_loadu_ps(pVect2 + 4));
+        sum1 = _mm_add_ps(sum1, _mm_mul_ps(diff1, diff1));
 
-        v1 = _mm_loadu_ps(pVect1);
-        pVect1 += 4;
-        v2 = _mm_loadu_ps(pVect2);
-        pVect2 += 4;
-        diff = _mm_sub_ps(v1, v2);
-        sum = _mm_add_ps(sum, _mm_mul_ps(diff, diff));
+        __m128 diff2 = _mm_sub_ps(_mm_loadu_ps(pVect1 + 8), _mm_loadu_ps(pVect2 + 8));
+        sum2 = _mm_add_ps(sum2, _mm_mul_ps(diff2, diff2));
 
-        v1 = _mm_loadu_ps(pVect1);
-        pVect1 += 4;
-        v2 = _mm_loadu_ps(pVect2);
-        pVect2 += 4;
-        diff = _mm_sub_ps(v1, v2);
-        sum = _mm_add_ps(sum, _mm_mul_ps(diff, diff));
+        __m128 diff3 = _mm_sub_ps(_mm_loadu_ps(pVect1 + 12), _mm_loadu_ps(pVect2 + 12));
+        sum3 = _mm_add_ps(sum3, _mm_mul_ps(diff3, diff3));
+
+        pVect1 += 16;
+        pVect2 += 16;
     }
 
-    _mm_store_ps(TmpRes, sum);
-    return TmpRes[0] + TmpRes[1] + TmpRes[2] + TmpRes[3];
+    __m128 sum = _mm_add_ps(_mm_add_ps(sum0, sum1), _mm_add_ps(sum2, sum3));
+    __m128 shuf = _mm_movehl_ps(sum, sum);
+    __m128 sums = _mm_add_ps(sum, shuf);
+    shuf = _mm_shuffle_ps(sums, sums, 0x1);
+    return _mm_cvtss_f32(_mm_add_ss(sums, shuf));
 }
 #endif
 
