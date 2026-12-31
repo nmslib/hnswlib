@@ -1108,8 +1108,10 @@ class HierarchicalNSW : public AlgorithmInterface<dist_t> {
         // update the feature vector associated with existing point with new vector
         memcpy(getDataByInternalId(internalId), dataPoint, data_size_);
 
+        std::unique_lock <std::mutex> templock(global);
         int maxLevelCopy = maxlevel_;
         tableint entryPointCopy = enterpoint_node_;
+        templock.unlock();
         // If point to be updated is entry point and graph just contains single element then just return.
         if (entryPointCopy == internalId && cur_element_count == 1)
             return OkStatus();
@@ -1128,8 +1130,11 @@ class HierarchicalNSW : public AlgorithmInterface<dist_t> {
             for (auto&& elOneHop : listOneHop) {
                 sCand.insert(elOneHop);
 
-                if (distribution(update_probability_generator_) > updateNeighborProbability)
-                    continue;
+                {
+                    std::unique_lock <std::mutex> lock_generator(global);
+                    if (distribution(update_probability_generator_) > updateNeighborProbability)
+                        continue;
+                }
 
                 sNeigh.insert(elOneHop);
 
@@ -1318,19 +1323,21 @@ class HierarchicalNSW : public AlgorithmInterface<dist_t> {
             label_lookup_[label] = cur_c;
         }
 
-        std::unique_lock <std::mutex> lock_el(link_list_locks_[cur_c]);
+        // `global` guards the level generator, maxlevel_ and enterpoint_node_.
+        // It is taken before the element lock, as in the rest of the insertion.
+        std::unique_lock <std::mutex> templock(global);
         int curlevel = getRandomLevel(mult_);
         if (level > 0)
             curlevel = level;
 
+        std::unique_lock <std::mutex> lock_el(link_list_locks_[cur_c]);
         element_levels_[cur_c] = curlevel;
 
-        std::unique_lock <std::mutex> templock(global);
         int maxlevelcopy = maxlevel_;
-        if (curlevel <= maxlevelcopy)
-            templock.unlock();
         tableint currObj = enterpoint_node_;
         tableint enterpoint_copy = enterpoint_node_;
+        if (curlevel <= maxlevelcopy)
+            templock.unlock();
 
         memset(data_level0_memory_ + cur_c * size_data_per_element_ + offsetLevel0_, 0, size_data_per_element_);
 
