@@ -29,6 +29,7 @@ set(EXAMPLE_NAMES
 
 set(TEST_NAMES
     epsilon_search_test
+    multiThread_insert_test
     multiThread_replace_test
     multiThreadLoad_test
     multivector_search_test
