@@ -29,10 +29,10 @@ class MultiVectorL2Space : public BaseMultiVectorSpace<DOCIDTYPE> {
         select_l2_wide_kernel();
         if (dim % 16 == 0)
             fstdistfunc_ = L2SqrSIMD16Ext;
-        else if (dim % 4 == 0)
-            fstdistfunc_ = L2SqrSIMD4Ext;
         else if (dim > 16)
             fstdistfunc_ = L2SqrSIMD16ExtResiduals;
+        else if (dim % 4 == 0)
+            fstdistfunc_ = L2SqrSIMD4Ext;
         else if (dim > 4)
             fstdistfunc_ = L2SqrSIMD4ExtResiduals;
 #endif
